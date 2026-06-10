@@ -1,15 +1,13 @@
 """
-Flask Blueprint that registers all recall-app routes:
+Flask Blueprint for the overtime recall application.
   /recall/           → main SPA page
   /recall/api/*      → JSON REST API
-  /recall/webhooks/* → Twilio callbacks
 """
 
 import logging
-from datetime import datetime, timezone
 from flask import Blueprint, jsonify, request, render_template_string
 
-from recall import models, engine, twilio_service
+from recall import models, engine
 
 logger = logging.getLogger(__name__)
 
@@ -24,18 +22,47 @@ bp = Blueprint("recall", __name__, url_prefix="/recall")
 @bp.route("/sessions")
 @bp.route("/employees")
 @bp.route("/supervisors")
+@bp.route("/list-types")
 def index():
-    with open("recall/templates/index.html") as f:
+    with open("recall/templates/index.html", encoding="utf-8") as f:
         return render_template_string(f.read())
 
 
 # ---------------------------------------------------------------------------
-# Job types
+# OT List Types
 # ---------------------------------------------------------------------------
 
-@bp.get("/api/job-types")
-def api_job_types():
-    return jsonify(models.get_job_types())
+@bp.get("/api/ot-list-types")
+def api_list_types():
+    return jsonify(models.get_all_list_types())
+
+
+@bp.post("/api/ot-list-types")
+def api_create_list_type():
+    data = request.json or {}
+    if not data.get("code") or not data.get("name"):
+        return jsonify({"error": "Champs requis : code, name"}), 400
+    with models.get_db() as conn:
+        cur = conn.execute(
+            "INSERT INTO ot_list_types (code, name, description) VALUES (?, ?, ?)",
+            (data["code"], data["name"], data.get("description", ""))
+        )
+        return jsonify({"id": cur.lastrowid}), 201
+
+
+@bp.get("/api/ot-list-types/<int:list_type_id>")
+def api_get_list_type(list_type_id):
+    lt = models.get_list_type(list_type_id)
+    if not lt:
+        return jsonify({"error": "Type de liste introuvable"}), 404
+    return jsonify(lt)
+
+
+@bp.get("/api/ot-list-types/<int:list_type_id>/members")
+def api_list_type_members(list_type_id):
+    work_sector = request.args.get("work_sector")
+    members = models.get_list_type_members(list_type_id, work_sector)
+    return jsonify(members)
 
 
 # ---------------------------------------------------------------------------
@@ -44,23 +71,36 @@ def api_job_types():
 
 @bp.get("/api/employees")
 def api_list_employees():
-    return jsonify(models.get_all_employees())
+    active_only = request.args.get("active_only", "true").lower() != "false"
+    return jsonify(models.get_all_employees(active_only=active_only))
 
 
 @bp.post("/api/employees")
 def api_create_employee():
     data = request.json or {}
-    required = ("name", "phone", "seniority")
-    if not all(k in data for k in required):
-        return jsonify({"error": "Champs requis : name, phone, seniority"}), 400
-    models.create_employee(
-        name=data["name"],
-        phone=data["phone"],
-        seniority=int(data["seniority"]),
-        job_types=data.get("job_types", []),
-        notes=data.get("notes", ""),
+    if not data.get("last_name") or not data.get("first_name"):
+        return jsonify({"error": "Champs requis : last_name, first_name"}), 400
+    emp_id = models.create_employee(
+        last_name=data["last_name"],
+        first_name=data["first_name"],
+        phone1=data.get("phone1"),
+        phone2=data.get("phone2"),
+        hire_date=data.get("hire_date"),
+        hire_seq=int(data.get("hire_seq", 1)),
+        last_recall_date=data.get("last_recall_date"),
+        statut=data.get("statut", "annuel"),
+        restriction=data.get("restriction"),
+        notes=data.get("notes"),
     )
-    return jsonify({"ok": True}), 201
+    return jsonify({"id": emp_id}), 201
+
+
+@bp.get("/api/employees/<int:employee_id>")
+def api_get_employee(employee_id):
+    emp = models.get_employee(employee_id)
+    if not emp:
+        return jsonify({"error": "Employé introuvable"}), 404
+    return jsonify(emp)
 
 
 @bp.put("/api/employees/<int:employee_id>")
@@ -88,10 +128,33 @@ def api_list_supervisors():
 @bp.post("/api/supervisors")
 def api_create_supervisor():
     data = request.json or {}
-    if not data.get("name") or not data.get("phone"):
-        return jsonify({"error": "Champs requis : name, phone"}), 400
-    models.create_supervisor(data["name"], data["phone"])
-    return jsonify({"ok": True}), 201
+    if not data.get("name"):
+        return jsonify({"error": "Champ requis : name"}), 400
+    sup_id = models.create_supervisor(
+        data["name"],
+        phone=data.get("phone"),
+        cellphone=data.get("cellphone"),
+    )
+    return jsonify({"id": sup_id}), 201
+
+
+@bp.get("/api/supervisors/<int:supervisor_id>")
+def api_get_supervisor(supervisor_id):
+    sup = models.get_supervisor(supervisor_id)
+    if not sup:
+        return jsonify({"error": "Contremaître introuvable"}), 404
+    return jsonify(sup)
+
+
+@bp.get("/api/guard-schedule")
+def api_guard_schedule():
+    return jsonify(models.get_guard_schedule())
+
+
+@bp.get("/api/guard-schedule/current")
+def api_current_guard():
+    guard = models.get_current_guard()
+    return jsonify(guard or {})
 
 
 # ---------------------------------------------------------------------------
@@ -106,17 +169,17 @@ def api_list_sessions():
 @bp.post("/api/sessions")
 def api_create_session():
     data = request.json or {}
-    required = ("work_type", "scheduled_date", "supervisor_id")
+    required = ("list_type_id", "work_sector", "work_date")
     if not all(k in data for k in required):
-        return jsonify({"error": "Champs requis : work_type, scheduled_date, supervisor_id"}), 400
+        return jsonify({"error": "Champs requis : list_type_id, work_sector, work_date"}), 400
 
     session_id = models.create_session(
-        work_type=data["work_type"],
+        list_type_id=int(data["list_type_id"]),
+        work_sector=data["work_sector"],
+        work_date=data["work_date"],
+        ot_start_time=data.get("ot_start_time"),
         description=data.get("description", ""),
-        scheduled_date=data["scheduled_date"],
-        supervisor_id=data["supervisor_id"],
-        sms_timeout_min=int(data.get("sms_timeout_min", 10)),
-        call_timeout_sec=int(data.get("call_timeout_sec", 30)),
+        supervisor_id=data.get("supervisor_id"),
     )
     return jsonify({"id": session_id}), 201
 
@@ -144,123 +207,114 @@ def api_cancel_session(session_id):
     return jsonify({"ok": True})
 
 
-@bp.get("/api/sessions/<int:session_id>/attempts")
-def api_session_attempts(session_id):
-    return jsonify(models.get_attempts_for_session(session_id))
+@bp.post("/api/sessions/<int:session_id>/complete")
+def api_complete_session(session_id):
+    models.update_session_status(session_id, "filled")
+    return jsonify({"ok": True})
 
 
-@bp.get("/api/sessions/<int:session_id>/recall-list")
-def api_recall_list(session_id):
-    """Preview the ordered recall list for a session (without modifying anything)."""
+@bp.get("/api/sessions/<int:session_id>/ordered-list")
+def api_ordered_list(session_id):
+    """Return the ordered recall list for a session."""
     session = models.get_session(session_id)
     if not session:
         return jsonify({"error": "Session introuvable"}), 404
-    ordered = models.get_ordered_recall_list(session["work_type"], session_id)
+    ordered = models.get_ordered_recall_list(session_id)
     return jsonify(ordered)
 
 
+@bp.get("/api/sessions/<int:session_id>/call-log")
+def api_session_call_log(session_id):
+    return jsonify(models.get_call_log_for_session(session_id))
+
+
+@bp.post("/api/sessions/<int:session_id>/next-call")
+def api_next_call(session_id):
+    """
+    Create the next call log entry for a specific employee.
+    Body: { employee_id, phone_used, recours_level, called_by?, notes? }
+    """
+    data = request.json or {}
+    required = ("employee_id", "phone_used", "recours_level")
+    if not all(k in data for k in required):
+        return jsonify({"error": "Champs requis : employee_id, phone_used, recours_level"}), 400
+
+    try:
+        call_log_id = engine.create_next_call_entry(
+            session_id=session_id,
+            employee_id=int(data["employee_id"]),
+            phone_used=data["phone_used"],
+            recours_level=int(data["recours_level"]),
+            called_by=data.get("called_by"),
+            notes=data.get("notes"),
+        )
+        return jsonify({"id": call_log_id}), 201
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+
+
 # ---------------------------------------------------------------------------
-# Twilio webhooks
+# Call log
 # ---------------------------------------------------------------------------
 
-@bp.post("/webhooks/sms")
-def webhook_sms():
-    """Inbound SMS from Twilio."""
-    from_number = request.form.get("From", "")
-    body = request.form.get("Body", "")
-    logger.info("SMS entrant de %s: %s", from_number, body)
-
-    # Find the attempt_id embedded in the message or look up by phone
-    attempt_id = _extract_attempt_id_from_sms(body, from_number)
-    if attempt_id:
-        response_type = twilio_service.parse_sms_response(body)
-        if response_type:
-            engine.handle_sms_response(attempt_id, response_type)
-
-    # Always return empty TwiML (no auto-reply)
-    from twilio.twiml.messaging_response import MessagingResponse
-    return str(MessagingResponse()), 200, {"Content-Type": "text/xml"}
+@bp.get("/api/call-log/<int:call_log_id>")
+def api_get_call_log(call_log_id):
+    entry = models.get_call_log_entry(call_log_id)
+    if not entry:
+        return jsonify({"error": "Entrée introuvable"}), 404
+    return jsonify(entry)
 
 
-@bp.post("/webhooks/call-response/<int:attempt_id>")
-def webhook_call_response(attempt_id):
-    """TwiML served when Twilio connects the call."""
-    attempt = models.get_attempt(attempt_id)
-    session = models.get_session(attempt["session_id"]) if attempt else None
+@bp.put("/api/call-log/<int:call_log_id>")
+def api_update_call_log(call_log_id):
+    """
+    Record a response for a call log entry.
+    Body: { response: 'O'|'RE'|'PR'|'TA', called_by?: str, notes?: str }
+    """
+    data = request.json or {}
+    response = data.get("response")
+    if response not in ("O", "RE", "PR", "TA"):
+        return jsonify({"error": "Réponse invalide. Valeurs: O, RE, PR, TA"}), 400
 
-    if not attempt or not session:
-        from twilio.twiml.voice_response import VoiceResponse
-        r = VoiceResponse()
-        r.say("Une erreur s'est produite. Au revoir.", language="fr-CA")
-        return str(r), 200, {"Content-Type": "text/xml"}
+    try:
+        engine.record_response(
+            call_log_id=call_log_id,
+            response=response,
+            called_by=data.get("called_by"),
+            notes=data.get("notes"),
+        )
+        # Check if we should try phone2
+        phone2_log_id = None
+        if response == "PR":
+            phone2_log_id = engine.handle_pr_try_phone2(
+                call_log_id, called_by=data.get("called_by")
+            )
+        return jsonify({"ok": True, "phone2_call_log_id": phone2_log_id})
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
 
-    retry = request.args.get("retry") == "1"
-    twiml = twilio_service.twiml_ivr_menu(
-        attempt_id=attempt_id,
-        employee_name=attempt["employee_name"],
-        work_type=session["work_type"],
-        scheduled_date=session["scheduled_date"],
+
+# ---------------------------------------------------------------------------
+# OT list members management
+# ---------------------------------------------------------------------------
+
+@bp.post("/api/ot-list-types/<int:list_type_id>/members")
+def api_add_member(list_type_id):
+    data = request.json or {}
+    if not data.get("employee_id"):
+        return jsonify({"error": "Champ requis : employee_id"}), 400
+    member_id = models.add_list_member(
+        list_type_id=list_type_id,
+        employee_id=int(data["employee_id"]),
+        home_sector=data.get("home_sector"),
+        recours_level=int(data.get("recours_level", 1)),
+        sub_role=data.get("sub_role"),
     )
-    if retry:
-        engine.handle_no_answer(attempt_id)
-    return twiml, 200, {"Content-Type": "text/xml"}
+    return jsonify({"id": member_id}), 201
 
 
-@bp.post("/webhooks/call-digit/<int:attempt_id>")
-def webhook_call_digit(attempt_id):
-    """Twilio POSTs here with the DTMF digit pressed."""
-    digit = request.form.get("Digits", "")
-    logger.info("Chiffre reçu pour attempt %d: %s", attempt_id, digit)
-
-    attempt = models.get_attempt(attempt_id)
-    session = models.get_session(attempt["session_id"]) if attempt else None
-
-    if digit == "3" and session and session.get("supervisor_phone"):
-        engine.handle_call_digit(attempt_id, "3")
-        twiml = twilio_service.twiml_transfer_to_supervisor(session["supervisor_phone"])
-    elif digit == "1":
-        engine.handle_call_digit(attempt_id, "1")
-        twiml = twilio_service.twiml_accepted()
-    elif digit == "2":
-        engine.handle_call_digit(attempt_id, "2")
-        twiml = twilio_service.twiml_refused()
-    else:
-        engine.handle_no_answer(attempt_id)
-        twiml = twilio_service.twiml_no_input()
-
-    return twiml, 200, {"Content-Type": "text/xml"}
-
-
-@bp.post("/webhooks/call-status/<int:attempt_id>")
-def webhook_call_status(attempt_id):
-    """Twilio call status callback (no-answer, busy, failed, etc.)."""
-    call_status = request.form.get("CallStatus", "")
-    logger.info("Status appel pour attempt %d: %s", attempt_id, call_status)
-    engine.handle_call_status(attempt_id, call_status)
-    return "", 204
-
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-def _extract_attempt_id_from_sms(body: str, from_number: str) -> int | None:
-    """
-    Extract attempt_id from the SMS body (format: "... (Réf: #42)")
-    or fall back to looking up the most recent active attempt by phone number.
-    """
-    import re
-    match = re.search(r"#(\d+)", body)
-    if match:
-        return int(match.group(1))
-
-    # Fallback: find the latest pending/sms_sent attempt for this phone
-    with models.get_db() as conn:
-        row = conn.execute(
-            """SELECT a.id FROM recall_attempts a
-               JOIN employees e ON a.employee_id = e.id
-               WHERE e.phone = ? AND a.status IN ('pending','sms_sent')
-               ORDER BY a.created_at DESC LIMIT 1""",
-            (from_number,),
-        ).fetchone()
-        return row["id"] if row else None
+@bp.delete("/api/ot-list-types/<int:list_type_id>/members/<int:employee_id>")
+def api_remove_member(list_type_id, employee_id):
+    sub_role = request.args.get("sub_role")
+    models.remove_list_member(list_type_id, employee_id, sub_role)
+    return jsonify({"ok": True})
